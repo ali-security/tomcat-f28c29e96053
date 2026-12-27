@@ -32,6 +32,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.servlet.http.WebConnection;
@@ -150,6 +151,14 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
     private int maxHeaderSize = Constants.DEFAULT_MAX_HEADER_SIZE;
     private int maxTrailerCount = Constants.DEFAULT_MAX_TRAILER_COUNT;
     private int maxTrailerSize = Constants.DEFAULT_MAX_TRAILER_SIZE;
+
+    // Overhead protection. Valid new streams reduce the overhead count and
+    // reset frames received increase it. If the count exceeds zero the
+    // connection is closed.
+    private final AtomicLong overheadCount = new AtomicLong(-10);
+    private int overheadResetFactor = Http2Protocol.DEFAULT_OVERHEAD_RESET_FACTOR;
+    private int overheadDataThreshold = Http2Protocol.DEFAULT_OVERHEAD_DATA_THRESHOLD;
+    private volatile int lastNonFinalDataPayload = overheadDataThreshold * 2;
 
 
     public Http2UpgradeHandler(Adapter adapter, Request coyoteRequest) {
@@ -337,6 +346,12 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
                                 sendStreamReset(se);
                             } else {
                                 stream.close(se);
+                            }
+                        } finally {
+                            if (isOverheadLimitExceeded()) {
+                                throw new ConnectionException(
+                                        sm.getString("upgradeHandler.tooMuchOverhead", connectionId),
+                                        Http2Error.ENHANCE_YOUR_CALM);
                             }
                         }
                     }
@@ -1138,6 +1153,21 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
     }
 
 
+    private void reduceOverheadCount() {
+        overheadCount.decrementAndGet();
+    }
+
+
+    private void increaseOverheadCount(int increment) {
+        overheadCount.addAndGet(increment);
+    }
+
+
+    boolean isOverheadLimitExceeded() {
+        return overheadCount.get() > 0;
+    }
+
+
     // ------------------------------------------- Configuration getters/setters
 
     public long getReadTimeout() {
@@ -1235,6 +1265,22 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
     }
 
 
+    public void setOverheadResetFactor(int overheadResetFactor) {
+        this.overheadResetFactor = overheadResetFactor;
+    }
+
+
+    public int getOverheadResetFactor() {
+        return overheadResetFactor;
+    }
+
+
+    public void setOverheadDataThreshold(int overheadDataThreshold) {
+        this.overheadDataThreshold = overheadDataThreshold;
+        lastNonFinalDataPayload = overheadDataThreshold * 2;
+    }
+
+
     // ----------------------------------------------- Http2Parser.Input methods
 
     @Override
@@ -1302,7 +1348,32 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
 
 
     @Override
-    public ByteBuffer startRequestBodyFrame(int streamId, int payloadSize) throws Http2Exception {
+    public ByteBuffer startRequestBodyFrame(int streamId, int payloadSize, boolean endOfStream)
+            throws Http2Exception {
+        // DATA frames reduce the overhead count ...
+        reduceOverheadCount();
+
+        // .. but lots of small payloads are inefficient so that will increase
+        // the overhead count unless it is the final DATA frame where small
+        // payloads are expected.
+
+        // See also https://bz.apache.org/bugzilla/show_bug.cgi?id=63690
+        // The buffering behaviour of some clients means that small data frames
+        // are much more frequent (roughly 1 in 20) than expected. Use an
+        // average over two frames to avoid false positives.
+        if (!endOfStream) {
+            int overheadThreshold = overheadDataThreshold;
+            int average = (lastNonFinalDataPayload >> 1) + (payloadSize >> 1);
+            lastNonFinalDataPayload = payloadSize;
+            // Avoid division by zero
+            if (average == 0) {
+                average = 1;
+            }
+            if (average < overheadThreshold) {
+                increaseOverheadCount(overheadThreshold / average);
+            }
+        }
+
         Stream stream = getStream(streamId, true);
         stream.checkState(FrameType.DATA);
         stream.receivedData(payloadSize);
@@ -1416,6 +1487,8 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
             setMaxProcessedStream(streamId);
             if (stream.isActive()) {
                 if (stream.receivedEndOfHeaders()) {
+                    // Valid new stream reduces the overhead count
+                    reduceOverheadCount();
                     processStreamOnContainerThread(stream);
                 }
             }
@@ -1432,6 +1505,7 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
 
     @Override
     public void reset(int streamId, long errorCode) throws Http2Exception  {
+        increaseOverheadCount(overheadResetFactor);
         Stream stream = getStream(streamId, true);
         stream.checkState(FrameType.RST);
         stream.receiveReset(errorCode);
